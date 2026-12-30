@@ -16,3 +16,13 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m unittest discover -s tests -v
+      - name: End-to-end synthetic demo and reconciliation
+        run: |
+          python generate_demo.py
+          python warehouse.py --db warehouse.sqlite load demo/orders_2026_01.csv
+          python warehouse.py --db warehouse.sqlite load demo/orders_2026_02.csv
+          python warehouse.py --db warehouse.sqlite load demo/orders_2026_01.csv
+          python warehouse.py --db warehouse.sqlite audit > audit.json
+          python -c "import json; r=json.load(open('audit.json')); assert (r['status'], r['fact_rows'], r['committed_batches']) == ('ok', 240, 2)"
+          python warehouse.py --db warehouse.sqlite export output
+          python -c "import csv; assert sum(1 for _ in csv.DictReader(open('output/fact_order.csv'))) == 240"

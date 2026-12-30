@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import io
 import json
 import sqlite3
 from datetime import date
@@ -30,8 +31,10 @@ CREATE TABLE IF NOT EXISTS load_audit(
 """
 
 
-def read_orders(source: Path) -> list[tuple]:
-    with source.open(newline="", encoding="utf-8-sig") as file:
+def read_orders(source: Path, *, snapshot: bytes | None = None) -> list[tuple]:
+    """Parse the same immutable bytes used for hashing when supplied."""
+    data = source.read_bytes() if snapshot is None else snapshot
+    with io.TextIOWrapper(io.BytesIO(data), newline="", encoding="utf-8-sig") as file:
         reader = csv.DictReader(file)
         if reader.fieldnames != list(REQUIRED):
             raise ValueError(f"CSV headers must be exactly {', '.join(REQUIRED)}")
@@ -67,8 +70,9 @@ def connect(db: Path) -> sqlite3.Connection:
 
 
 def ingest(db: Path, source: Path) -> dict:
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    rows = read_orders(source)
+    snapshot = source.read_bytes()
+    digest = hashlib.sha256(snapshot).hexdigest()
+    rows = read_orders(source, snapshot=snapshot)
     con = connect(db)
     try:
         # Begin explicitly: the audit and all dimension/fact changes are atomic.
@@ -111,6 +115,61 @@ def export(db: Path, out: Path) -> None:
                 writer.writerows(cursor)
 
 
+def audit(db: Path) -> dict:
+    """Reconcile the committed warehouse against its load ledger, without writing.
+
+    One read transaction pins a consistent snapshot while another connection
+    may be ingesting. This checks counts and integrity, not source-file values.
+    """
+    con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        con.execute("BEGIN")
+        batches = con.execute(
+            "SELECT sha256, loaded_rows, inserted_rows, loaded_at "
+            "FROM load_audit ORDER BY loaded_at, sha256"
+        ).fetchall()
+        fact_rows = con.execute("SELECT COUNT(*) FROM fact_order").fetchone()[0]
+        product_rows = con.execute("SELECT COUNT(*) FROM dim_product").fetchone()[0]
+        integrity = [r[0] for r in con.execute("PRAGMA integrity_check")]
+        foreign_key_violations = sum(1 for _ in con.execute("PRAGMA foreign_key_check"))
+        counts_valid = all(
+            isinstance(total, int) and isinstance(added, int)
+            and 0 <= added <= total
+            for _, total, added, _ in batches
+        )
+        loaded = sum(r[1] for r in batches) if counts_valid else None
+        inserted = sum(r[2] for r in batches) if counts_valid else None
+        ledger_valid = counts_valid and all(
+            isinstance(sha, str) and len(sha) == 64
+            and all(c in "0123456789abcdef" for c in sha)
+            for sha, _, _, _ in batches
+        )
+        checks = {
+            "integrity_ok": integrity == ["ok"],
+            "foreign_keys_ok": foreign_key_violations == 0,
+            "ledger_valid": ledger_valid,
+            "fact_count_matches": inserted == fact_rows,
+        }
+        return {
+            "status": "ok" if all(checks.values()) else "mismatch",
+            "checks": checks,
+            "fact_rows": fact_rows,
+            "product_rows": product_rows,
+            "committed_batches": len(batches),
+            "ledger_loaded_rows": loaded,
+            "ledger_inserted_rows": inserted,
+            "ledger_existing_rows": loaded - inserted if counts_valid else None,
+            "foreign_key_violations": foreign_key_violations,
+            "batches": [
+                {"sha256": sha, "loaded_rows": total, "inserted_rows": added,
+                 "existing_rows": total - added if counts_valid else None, "loaded_at_utc": at}
+                for sha, total, added, at in batches
+            ],
+        }
+    finally:
+        con.close()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=Path("warehouse.sqlite"))
@@ -119,12 +178,18 @@ def main() -> None:
     load.add_argument("source", type=Path)
     exp = sub.add_parser("export")
     exp.add_argument("out", type=Path)
+    sub.add_parser("audit", help="Reconcile facts with the committed batch ledger")
     args = parser.parse_args()
     try:
         if args.command == "load":
             print(json.dumps(ingest(args.db, args.source)))
-        else:
+        elif args.command == "export":
             export(args.db, args.out)
+        else:
+            report = audit(args.db)
+            print(json.dumps(report, indent=2))
+            if report["status"] != "ok":
+                parser.exit(1)
     except (ValueError, OSError, sqlite3.Error) as error:
         parser.exit(2, f"Error: {error}\n")
 
