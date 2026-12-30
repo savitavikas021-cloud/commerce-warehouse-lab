@@ -1,0 +1,8 @@
+// Create these measures individually in a Power BI model.
+// Import fact_order.csv and dim_product.csv, with product_id relationship 1:*.
+// Keep monetary columns as whole-number EUR cents.
+Revenue EUR = DIVIDE(SUMX(fact_order, fact_order[units] * fact_order[unit_price_cents]), 100)
+Cost EUR = DIVIDE(SUMX(fact_order, fact_order[units] * fact_order[unit_cost_cents]), 100)
+Gross Profit EUR = [Revenue EUR] - [Cost EUR]
+Gross Margin % = DIVIDE([Gross Profit EUR], [Revenue EUR])
+Units Sold = SUM(fact_order[units])
