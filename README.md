@@ -53,6 +53,8 @@ python -m unittest discover -s tests -v
 ```
 The first two loads each insert 120 orders; the repeated first batch is skipped. Audit should report 240 facts, two committed batches and all four checks true. Export creates fact, dimension and aggregated monthly/category CSVs. This is a sample single-currency, one-order-per-ID schema, not a production ERP. It assumes positive units and immutable order IDs; returns, tax, multi-currency, slowly changing dimensions and historical corrections are not implemented. Files are read into memory once per ingestion, and the same byte snapshot is used for parsing and hashing. Do not edit files during the initial read; SQL calculations are intended for modest-sized demo datasets (large aggregations can exceed integer bounds). Generic business profit here is revenue minus stated cost, not full accounting profit. No cloud or Power BI runtime test was performed.
 
+Units and amounts in cents must contain ASCII digits only. The loader rejects malformed quoted fields before writing a batch. Export opens an existing database read-only and uses a single SQLite snapshot for all three CSVs.
+
 ## Audit command
 
 ```bash

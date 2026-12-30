@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from contextlib import closing
 import hashlib
 import io
 import json
@@ -35,7 +36,7 @@ def read_orders(source: Path, *, snapshot: bytes | None = None) -> list[tuple]:
     """Parse the same immutable bytes used for hashing when supplied."""
     data = source.read_bytes() if snapshot is None else snapshot
     with io.TextIOWrapper(io.BytesIO(data), newline="", encoding="utf-8-sig") as file:
-        reader = csv.DictReader(file)
+        reader = csv.DictReader(file, strict=True)
         if reader.fieldnames != list(REQUIRED):
             raise ValueError(f"CSV headers must be exactly {', '.join(REQUIRED)}")
         rows = []
@@ -50,7 +51,10 @@ def read_orders(source: Path, *, snapshot: bytes | None = None) -> list[tuple]:
                 parsed_date = date.fromisoformat(row["order_date"])
                 if row["order_date"] != parsed_date.isoformat():
                     raise ValueError("date must have YYYY-MM-DD format")
-                units, price, cost = (int(row[k]) for k in ("units", "unit_price_cents", "unit_cost_cents"))
+                values = [row[k] for k in ("units", "unit_price_cents", "unit_cost_cents")]
+                if not all(v.isascii() and v.isdecimal() for v in values):
+                    raise ValueError("units and cents must contain only ASCII digits")
+                units, price, cost = map(int, values)
                 if units <= 0 or price < 0 or cost < 0:
                     raise ValueError("invalid units or amounts")
                 if any(n > 1_000_000_000 for n in (units, price, cost)):
@@ -104,8 +108,10 @@ def ingest(db: Path, source: Path) -> dict:
 
 
 def export(db: Path, out: Path) -> None:
-    out.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(db) as con:
+    # All three reports must reflect the same committed batch, even in WAL mode.
+    with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+        con.execute("BEGIN")
+        out.mkdir(parents=True, exist_ok=True)
         for name in ("monthly_commerce", "fact_order", "dim_product"):
             query = (ROOT / "sql" / "monthly_commerce.sql").read_text() if name == "monthly_commerce" else f"SELECT * FROM {name} ORDER BY 1"
             cursor = con.execute(query)
@@ -190,7 +196,7 @@ def main() -> None:
             print(json.dumps(report, indent=2))
             if report["status"] != "ok":
                 parser.exit(1)
-    except (ValueError, OSError, sqlite3.Error) as error:
+    except (ValueError, OSError, csv.Error, sqlite3.Error) as error:
         parser.exit(2, f"Error: {error}\n")
 
 
